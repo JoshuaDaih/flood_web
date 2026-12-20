@@ -1,0 +1,5 @@
+openmeteo_cache/
+__pycache__/
+flood_results/
+.idea/
+*.zip

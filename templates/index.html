@@ -1,0 +1,361 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <link rel="icon" href="data:,">
+    <title>淹水模擬系統</title>
+    <style>
+        body { font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; margin: 40px auto; max-width: 800px; line-height: 1.6; }
+        .btn { padding: 12px 24px; font-size: 16px; background-color: #007bff; color: white; border: none; border-radius: 5px; cursor: pointer; margin-top: 10px; }
+        .btn:hover { background-color: #0056b3; }
+        .btn:disabled { background-color: #cccccc; cursor: not-allowed; }
+        .btn-stop { padding: 12px 20px; font-size: 16px; background-color: #dc3545; color: white; border: none; border-radius: 5px; cursor: pointer; margin-top: 10px; margin-left: 8px; display: none; }
+        .btn-stop:hover { background-color: #b02a37; }
+        .btn-stop:disabled { background-color: #e6a2a8; cursor: not-allowed; }
+        .btn-3d { display: inline-block; margin-top: 10px; padding: 10px 18px; background-color: #28a745; color: white; text-decoration: none; border-radius: 5px; font-weight: bold; }
+        .btn-3d:hover { background-color: #218838; }
+        #results { margin-top: 30px; padding: 20px; border: 1px solid #ddd; border-radius: 5px; display: none; }
+        .loader { display: none; margin-top: 15px; color: #555; font-weight: bold; }
+        img { max-width: 100%; height: auto; margin-top: 15px; border: 1px solid #eee; }
+        .success { color: green; }
+        .error { color: red; }
+        .form-group { margin-bottom: 15px; }
+        label { font-weight: bold; margin-right: 10px; }
+        input[type="date"], select { padding: 8px; font-size: 16px; border: 1px solid #ccc; border-radius: 4px; }
+        pre { background: #1e1e1e; color: #d4d4d4; padding: 12px; border-radius: 5px; overflow-x: auto; max-height: 250px; font-size: 13px; }
+        #progressWrap { display: none; margin-top: 10px; }
+        #progressTrack { width: 100%; height: 22px; background: #e9ecef; border-radius: 6px; overflow: hidden; }
+        #progressBar { width: 0%; height: 100%; background: #007bff; color: #fff; font-size: 13px; line-height: 22px; text-align: center; transition: width 0.3s ease; }
+        #progressText { margin-top: 5px; font-size: 14px; color: #555; }
+    </style>
+</head>
+<body>
+    <h1>台北地區淹水模擬儀表板</h1>
+
+    <div class="form-group">
+        <label for="simMode">模擬模式：</label>
+        <select id="simMode" onchange="toggleDateInput()">
+            <option value="my_location">📍 目前位置附近 (裝置定位 + 線上地形與降雨)</option>
+            <option value="taipei">大台北地區</option>
+            <option value="valley">Demo 測試：山谷 (valley)</option>
+            <option value="basin">Demo 測試：盆地 (basin)</option>
+            <option value="coast">Demo 測試：海岸 (coast)</option>
+        </select>
+    </div>
+
+    <div class="form-group" id="dateGroup">
+        <label for="simDate">預測目標日期：</label>
+        <input type="date" id="simDate" required>
+    </div>
+
+    <button id="runBtn" class="btn" onclick="runSimulation()">▶ 開始執行模擬</button>
+    <button id="stopBtn" class="btn-stop" onclick="stopSimulation()">■ 停止模擬</button>
+
+    <div id="loader" class="loader">flood_sim.py 計算中，這可能需要幾分鐘的時間，請稍候...</div>
+    <div id="progressWrap">
+        <div id="progressTrack">
+            <div id="progressBar">0%</div>
+        </div>
+        <div id="progressText">準備中...</div>
+    </div>
+
+    <div id="results">
+        <h3 id="status-msg"></h3>
+        <a id="link-3d" class="btn-3d" href="" target="_blank" style="display: none;">🗺️ 開啟 3D 互動淹水視圖</a>
+        <img id="result-img" src="" alt="災害潛勢圖" style="display: none;">
+        <details id="log-box" style="margin-top: 15px; display: none;">
+            <summary style="cursor: pointer; font-weight: bold;">查看執行紀錄 (Terminal Log)</summary>
+            <pre id="log-content"></pre>
+        </details>
+    </div>
+
+    <script>
+        let progressTimer = null;
+        let activePollToken = 0;
+
+        window.onload = function() {
+            const dateInput = document.getElementById('simDate');
+            const tomorrow = new Date();
+            tomorrow.setDate(tomorrow.getDate() + 1);
+            // 使用本地時區組出 YYYY-MM-DD，避免台灣 00:00-08:00 退回今天
+            const y = tomorrow.getFullYear();
+            const m = String(tomorrow.getMonth() + 1).padStart(2, '0');
+            const d = String(tomorrow.getDate()).padStart(2, '0');
+            dateInput.value = `${y}-${m}-${d}`;
+            toggleDateInput();
+
+            fetch('/active_job', { cache: 'no-store' })
+                .then(res => res.json())
+                .then(info => {
+                    if (info.job_id) {
+                        const datePart = info.date ? `（${info.date}）` : '';
+                        startPolling(info.job_id, `偵測到執行中的模擬：${info.mode}${datePart}，已接回進度...`);
+                    }
+                })
+                .catch(() => {});
+        };
+
+        function toggleDateInput() {
+            const mode = document.getElementById('simMode').value;
+            const needDate = (mode === 'taipei' || mode === 'my_location');
+            document.getElementById('dateGroup').style.display = needDate ? 'block' : 'none';
+        }
+
+        function showError(message) {
+            const btn = document.getElementById('runBtn');
+            const stopBtn = document.getElementById('stopBtn');
+            const loader = document.getElementById('loader');
+            const progressWrap = document.getElementById('progressWrap');
+            const resultsDiv = document.getElementById('results');
+            const statusMsg = document.getElementById('status-msg');
+
+            loader.style.display = 'none';
+            progressWrap.style.display = 'none';
+            stopBtn.style.display = 'none';
+            btn.disabled = false;
+            resultsDiv.style.display = 'block';
+            statusMsg.innerText = message;
+            statusMsg.className = 'error';
+        }
+
+        function stopSimulation() {
+            const btn = document.getElementById('runBtn');
+            const stopBtn = document.getElementById('stopBtn');
+            const loader = document.getElementById('loader');
+            const progressWrap = document.getElementById('progressWrap');
+            const progressText = document.getElementById('progressText');
+            const resultsDiv = document.getElementById('results');
+            const statusMsg = document.getElementById('status-msg');
+
+            activePollToken += 1;
+            if (progressTimer) {
+                clearTimeout(progressTimer);
+                progressTimer = null;
+            }
+            stopBtn.disabled = true;
+            progressText.innerText = '正在停止模擬...';
+
+            fetch('/stop_simulation', { method: 'POST' })
+                .then(res => res.json())
+                .then(data => {
+                    stopBtn.disabled = false;
+                    stopBtn.style.display = 'none';
+                    loader.style.display = 'none';
+                    progressWrap.style.display = 'none';
+                    btn.disabled = false;
+                    resultsDiv.style.display = 'block';
+                    statusMsg.innerText = data.message || '已停止模擬，請重新選擇日期後執行。';
+                    statusMsg.className = '';
+                })
+                .catch(err => {
+                    stopBtn.disabled = false;
+                    showError('停止模擬失敗: ' + err);
+                });
+        }
+
+        function runSimulation() {
+            const mode = document.getElementById('simMode').value;
+            const dateVal = document.getElementById('simDate').value;
+
+            if ((mode === 'taipei' || mode === 'my_location') && !dateVal) {
+                alert("請先選擇一個預測日期！");
+                return;
+            }
+
+            if (mode === 'my_location') {
+                if (!navigator.geolocation) {
+                    alert("你的瀏覽器不支援定位功能。");
+                    return;
+                }
+                const btn = document.getElementById('runBtn');
+                const loader = document.getElementById('loader');
+                document.getElementById('progressWrap').style.display = 'none';
+                document.getElementById('results').style.display = 'none';
+                document.getElementById('stopBtn').style.display = 'none';
+                btn.disabled = true;
+                loader.innerText = "正在取得裝置定位，請在瀏覽器點選「允許」...";
+                loader.style.display = 'block';
+
+                navigator.geolocation.getCurrentPosition(
+                    (pos) => {
+                        const lat = pos.coords.latitude;
+                        const lon = pos.coords.longitude;
+                        loader.innerText = `已取得座標 (${lat.toFixed(4)}, ${lon.toFixed(4)})，正在啟動 ${dateVal} 模擬...`;
+                        sendSimulationRequest({ mode: mode, date: dateVal, lat: lat, lon: lon });
+                    },
+                    (err) => {
+                        btn.disabled = false;
+                        loader.style.display = 'none';
+                        alert("定位失敗：" + err.message + "（請確認已允許瀏覽器存取位置）");
+                    },
+                    { enableHighAccuracy: true, timeout: 10000 }
+                );
+            } else {
+                sendSimulationRequest({ mode: mode, date: dateVal });
+            }
+        }
+
+        function sendSimulationRequest(payload) {
+            const btn = document.getElementById('runBtn');
+            const loader = document.getElementById('loader');
+            const resultsDiv = document.getElementById('results');
+            const resultImg = document.getElementById('result-img');
+            const link3d = document.getElementById('link-3d');
+            const logBox = document.getElementById('log-box');
+
+            btn.disabled = true;
+            if (payload.mode !== 'my_location') {
+                const datePart = (payload.mode === 'taipei' && payload.date) ? `（${payload.date}）` : '';
+                loader.innerText = `正在啟動模擬：${payload.mode}${datePart}...`;
+            }
+            loader.style.display = 'block';
+            resultsDiv.style.display = 'none';
+            resultImg.style.display = 'none';
+            link3d.style.display = 'none';
+            logBox.style.display = 'none';
+
+            fetch('/run_simulation', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload)
+            })
+            .then(res => res.json())
+            .then(data => {
+                if (data.status === 'started' || data.status === 'busy') {
+                    startPolling(
+                        data.job_id,
+                        data.status === 'busy'
+                            ? data.message
+                            : '啟動模擬中...'
+                    );
+                } else {
+                    showError("執行失敗: " + (data.message || "未知錯誤"));
+                }
+            })
+            .catch(err => {
+                showError("網路發生錯誤: " + err);
+            });
+        }
+
+        function startPolling(jobId, initialText) {
+            const btn = document.getElementById('runBtn');
+            const stopBtn = document.getElementById('stopBtn');
+            const loader = document.getElementById('loader');
+            const progressWrap = document.getElementById('progressWrap');
+            const progressBar = document.getElementById('progressBar');
+            const progressText = document.getElementById('progressText');
+            const resultsDiv = document.getElementById('results');
+            const statusMsg = document.getElementById('status-msg');
+            const resultImg = document.getElementById('result-img');
+            const link3d = document.getElementById('link-3d');
+            const logBox = document.getElementById('log-box');
+            const logContent = document.getElementById('log-content');
+
+            if (progressTimer) {
+                clearTimeout(progressTimer);
+                progressTimer = null;
+            }
+            activePollToken += 1;
+            const myToken = activePollToken;
+            let failCount = 0;
+
+            btn.disabled = true;
+            stopBtn.disabled = false;
+            stopBtn.style.display = 'inline-block';
+            loader.style.display = 'block';
+            resultsDiv.style.display = 'none';
+            resultImg.style.display = 'none';
+            link3d.style.display = 'none';
+            logBox.style.display = 'none';
+            progressWrap.style.display = 'block';
+            progressBar.style.width = '0%';
+            progressBar.innerText = '0%';
+            progressText.innerText = initialText || '啟動模擬中...';
+
+            function pollOnce() {
+                if (myToken !== activePollToken) return;
+                fetch(`/progress/${jobId}?t=${Date.now()}`, { cache: 'no-store' })
+                    .then(async res => {
+                        let body = {};
+                        try { body = await res.json(); } catch (_) {}
+                        if (!res.ok) {
+                            const err = new Error(body.message || `HTTP ${res.status}`);
+                            err.fatal = (res.status === 404);
+                            throw err;
+                        }
+                        return body;
+                    })
+                    .then(p => {
+                        if (myToken !== activePollToken) return;
+                        failCount = 0;
+
+                        if (p.mode) {
+                            const datePart = p.date ? `（${p.date}）` : '';
+                            loader.innerText = `正在執行模擬：${p.mode}${datePart}...`;
+                        }
+                        progressBar.style.width = p.percent + '%';
+                        progressBar.innerText = p.percent + '%';
+                        progressText.innerText = p.text || '';
+
+                        if (p.status === 'running') {
+                            progressTimer = setTimeout(pollOnce, 1000);
+                            return;
+                        }
+
+                        progressTimer = null;
+                        loader.style.display = 'none';
+                        stopBtn.style.display = 'none';
+                        btn.disabled = false;
+                        resultsDiv.style.display = 'block';
+
+                        const ts = '?t=' + Date.now();
+                        if (p.status === 'success') {
+                            progressBar.style.width = '100%';
+                            progressBar.innerText = '100%';
+                            progressText.innerText = p.text || '模擬完成！';
+                            statusMsg.innerText = p.message || '模擬執行完成！';
+                            statusMsg.className = 'success';
+                            if (p.image_url) {
+                                resultImg.src = p.image_url + ts;
+                                resultImg.style.display = 'block';
+                            }
+                            if (p.html_3d_url) {
+                                link3d.href = p.html_3d_url + ts;
+                                link3d.style.display = 'inline-block';
+                            }
+                            logBox.open = false;
+                        } else if (p.status === 'cancelled') {
+                            progressWrap.style.display = 'none';
+                            statusMsg.innerText = p.message || '已手動停止模擬。';
+                            statusMsg.className = '';
+                        } else {
+                            progressWrap.style.display = 'none';
+                            statusMsg.innerText = '執行失敗: ' + (p.message || '未知錯誤');
+                            statusMsg.className = 'error';
+                            logBox.open = true;
+                        }
+
+                        if (p.log) {
+                            logContent.innerText = p.log;
+                            logBox.style.display = 'block';
+                        }
+                    })
+                    .catch(err => {
+                        if (myToken !== activePollToken) return;
+                        failCount += 1;
+                        if (err.fatal || failCount >= 5) {
+                            progressTimer = null;
+                            showError('查詢進度失敗: ' + err.message);
+                            return;
+                        }
+                        progressText.innerText = `連線不穩，正在重試 (${failCount}/5)...`;
+                        progressTimer = setTimeout(pollOnce, 2000);
+                    });
+            }
+
+            pollOnce();
+        }
+    </script>
+</body>
+</html>
