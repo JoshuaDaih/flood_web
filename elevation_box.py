@@ -15,7 +15,7 @@ flood_sim.py --dem.
 """
 import argparse
 import time
-
+import random
 import math
 
 import numpy as np
@@ -46,7 +46,47 @@ def make_grid(south, west, north, east, step, step_lon=None):
     return pd.DataFrame({"lat": lat_g.ravel().round(6), "lon": lon_g.ravel().round(6)})
 
 
-def get_elevations(lats, lons, pause=1.0, retries=3):
+def get_elevations(lats, lons, pause=1.2, retries=8):
+    """Look up elevations (metres) in batches of 100 with backoff and Retry-After support."""
+    heights = []
+    n = len(lats)
+    session = requests.Session()
+
+    for i in range(0, n, BATCH):
+        params = {
+            "latitude": ",".join(f"{x:.5f}" for x in lats[i:i + BATCH]),
+            "longitude": ",".join(f"{x:.5f}" for x in lons[i:i + BATCH]),
+        }
+        for attempt in range(retries):
+            try:
+                r = session.get(URL, params=params, timeout=20)
+            except requests.RequestException as exc:
+                wait = min(30, 3 * (attempt + 1)) + random.uniform(0.5, 1.5)
+                print(f"  network error ({exc}); retrying in {wait:.1f}s...", flush=True)
+                time.sleep(wait)
+                continue
+
+            if r.status_code == 429 or r.status_code >= 500:
+                retry_after = r.headers.get("Retry-After")
+                if retry_after and retry_after.isdigit():
+                    wait = int(retry_after) + random.uniform(0.5, 2.0)
+                else:
+                    wait = min(65, 5 * (2 ** attempt)) + random.uniform(0.5, 2.0)
+                print(f"  rate limited ({r.status_code}), waiting {wait:.1f}s (attempt {attempt + 1}/{retries})...", flush=True)
+                time.sleep(wait)
+                continue
+
+            r.raise_for_status()
+            break
+        else:
+            raise RuntimeError("Rate limited too many times; try a larger --step.")
+
+        heights.extend(r.json()["elevation"])
+        print(f"  {min(i + BATCH, n)}/{n} points done", flush=True)
+        if i + BATCH < n:
+            time.sleep(pause)
+
+    return heights
     """Look up elevations (metres) in batches of 100."""
     heights = []
     n = len(lats)
